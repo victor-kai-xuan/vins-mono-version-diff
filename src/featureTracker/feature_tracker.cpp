@@ -15,6 +15,7 @@
 
 #include "../estimator/parameters.h"
 #include "../utility/vins_timing.h"
+#include "../utility/async_file_logger.h"
 
 namespace {
 
@@ -30,9 +31,8 @@ void append_feature_statistic(const std::string &line)
     {
     }
     const std::string path = OUTPUT_FOLDER + "/statistic.txt";
-    std::ofstream file(path, std::ios::app);
-    if (file)
-        file << line;
+    // 前端线程每帧都会调用: 只入队, 由 vins_logw 线程落盘(原来每次 open/append/close 同步写)
+    AsyncFileLogger::instance().write(path, line);
 }
 
 }  // namespace

@@ -8,6 +8,8 @@
  *******************************************************/
 
 #include "visualization.h"
+#include "async_file_logger.h"
+#include <sstream>
 
 // using namespace ros;
 using namespace Eigen;
@@ -169,23 +171,26 @@ void pubOdometry(const Estimator &estimator, const std_msgs::msg::Header &header
         pub_path->publish(path);
 
         // write result to file
-        ofstream foutC(VINS_RESULT_PATH, ios::app);
-        foutC.setf(ios::fixed, ios::floatfield);
-        foutC.precision(0);
-        foutC << header.stamp.sec + header.stamp.nanosec * (1e-9) << ",";
-        foutC.precision(5);
-        foutC << estimator.Ps[WINDOW_SIZE].x() << ","
-              << estimator.Ps[WINDOW_SIZE].y() << ","
-              << estimator.Ps[WINDOW_SIZE].z() << ","
-              << tmp_Q.w() << ","
-              << tmp_Q.x() << ","
-              << tmp_Q.y() << ","
-              << tmp_Q.z() << ","
-              << estimator.Vs[WINDOW_SIZE].x() << ","
-              << estimator.Vs[WINDOW_SIZE].y() << ","
-              << estimator.Vs[WINDOW_SIZE].z() << ","
-              << time << endl;
-        foutC.close();
+        // 异步落盘: 原来每帧 open/append/close 同步写, 存储卡顿会直接阻塞后端线程
+        {
+            std::ostringstream foutC;
+            foutC.setf(ios::fixed, ios::floatfield);
+            foutC.precision(0);
+            foutC << header.stamp.sec + header.stamp.nanosec * (1e-9) << ",";
+            foutC.precision(5);
+            foutC << estimator.Ps[WINDOW_SIZE].x() << ","
+                  << estimator.Ps[WINDOW_SIZE].y() << ","
+                  << estimator.Ps[WINDOW_SIZE].z() << ","
+                  << tmp_Q.w() << ","
+                  << tmp_Q.x() << ","
+                  << tmp_Q.y() << ","
+                  << tmp_Q.z() << ","
+                  << estimator.Vs[WINDOW_SIZE].x() << ","
+                  << estimator.Vs[WINDOW_SIZE].y() << ","
+                  << estimator.Vs[WINDOW_SIZE].z() << ","
+                  << time << "\n";
+            AsyncFileLogger::instance().write(VINS_RESULT_PATH, foutC.str());
+        }
         Eigen::Vector3d tmp_T = estimator.Ps[WINDOW_SIZE];
         ROS_DEBUG("time: %f, t: %f %f %f q: %f %f %f %f \n", header.stamp.sec + header.stamp.nanosec * (1e-9),
                tmp_T.x(), tmp_T.y(), tmp_T.z(),

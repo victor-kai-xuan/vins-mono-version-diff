@@ -337,6 +337,7 @@ int main(int argc, char **argv)
     std::thread sync_thread{sync_process};
 
     Utility::set_thread_affinity(sync_thread.native_handle(), {7});
+    pthread_setname_np(sync_thread.native_handle(), "vins_sync");
     rclcpp::spin(n);
 
     return 0;

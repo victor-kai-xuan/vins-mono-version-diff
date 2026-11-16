@@ -9,6 +9,7 @@ EstimatorMargin::EstimatorMargin()
     mMarginalization.unlock();
     marginalThread = std::thread(&EstimatorMargin::processMarginalization, this);
     Utility::set_thread_affinity(marginalThread.native_handle(), {4, 5, 6, 7});
+    pthread_setname_np(marginalThread.native_handle(), "vins_margin");
 }
 
 EstimatorMargin::~EstimatorMargin()

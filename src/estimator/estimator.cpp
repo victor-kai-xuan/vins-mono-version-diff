@@ -12,6 +12,7 @@
 #include "../utility/utility.h"
 #include "../utility/vins_timing.h"
 #include "../utility/tic_toc.h"
+#include "../utility/async_file_logger.h"
 
 #include <chrono>
 #include <ctime>
@@ -30,7 +31,7 @@ namespace
 struct DriftLogCtx
 {
     std::mutex mu;
-    std::ofstream stream;
+    std::string path;
     bool open{false};
 
     static std::string wall_prefix()
@@ -74,26 +75,19 @@ struct DriftLogCtx
 #endif
             std::ostringstream ts;
             ts << std::put_time(&tm, "%Y%m%d_%H%M%S");
-            const std::string path = OUTPUT_FOLDER + "/result_" + ts.str() + ".txt";
-            stream.open(path, std::ios::out | std::ios::trunc);
-            open = stream.is_open();
-            if (open)
-            {
-                stream << "# VINS drift debug -> " << path << "\n";
-                stream.flush();
-            }
+            path = OUTPUT_FOLDER + "/result_" + ts.str() + ".txt";
+            open = true;
+            AsyncFileLogger::instance().write(path, "# VINS drift debug -> " + path + "\n");
         }
-        if (!open)
-            return;
-        stream << wall_prefix() << ' ' << line << '\n';
-        stream.flush();
+        // 只入队, 真正写盘在 vins_logw 线程, 调用方(后端/持锁区)不会被存储阻塞
+        AsyncFileLogger::instance().write(path, wall_prefix() + ' ' + line + '\n');
     }
 
     void close_stream()
     {
         std::lock_guard<std::mutex> lk(mu);
-        if (stream.is_open())
-            stream.close();
+        if (open)
+            AsyncFileLogger::instance().close(path);
         open = false;
     }
 };
@@ -228,16 +222,19 @@ Estimator::~Estimator()
 {
     delete estimatorMargin;
 
-    if (imu_frame_count_log_.is_open())
-        imu_frame_count_log_.close();
+    if (!imu_frame_count_log_path_.empty())
+        AsyncFileLogger::instance().close(imu_frame_count_log_path_);
 
     drift_log_close();
+    AsyncFileLogger::instance().flush();
 
     if (MULTIPLE_THREAD)
     {
         processThread.join();
         printf("join thread \n");
     }
+
+    delete ceres_context_; // 后端线程已退出, 不会再用到
 }
 
 void Estimator::clearState()
@@ -253,8 +250,8 @@ void Estimator::clearState()
     imu_received_total_.store(0, std::memory_order_relaxed);
     imu_received_total_at_last_image_ = 0;
     imu_frame_count_log_inited_ = false;
-    if (imu_frame_count_log_.is_open())
-        imu_frame_count_log_.close();
+    if (!imu_frame_count_log_path_.empty())
+        AsyncFileLogger::instance().close(imu_frame_count_log_path_);
     imu_frame_count_log_path_.clear();
     imu_warmup_done_ = false;
 
@@ -387,6 +384,7 @@ void Estimator::setParameter()
     if (MULTIPLE_THREAD)
     {
         estimatorMargin = new EstimatorMargin();
+        pthread_setname_np(processThread.native_handle(), "vins_backend");
     }
     mProcess.unlock();
 }
@@ -821,16 +819,11 @@ void Estimator::initImuFrameCountLogIfNeeded()
     ts << std::put_time(&tm, "%Y%m%d_%H%M%S");
 
     imu_frame_count_log_path_ = OUTPUT_FOLDER + "/imu_counts_per_image_pair_" + ts.str() + ".txt";
-    imu_frame_count_log_.open(imu_frame_count_log_path_, std::ios::out);
-    imu_frame_count_log_inited_ = imu_frame_count_log_.is_open();
-
-    if (imu_frame_count_log_inited_)
-    {
-        imu_frame_count_log_ << "# t0 t1 imu_received_between_images imu_used_for_fusion"
-                                " dt_mean dt_std dt_min dt_max out_of_order_count gap_count a_norm_mean w_norm_mean"
-                                " imu_buf_front_time imu_buf_back_time\n";
-        imu_frame_count_log_.flush();
-    }
+    imu_frame_count_log_inited_ = true;
+    AsyncFileLogger::instance().write(imu_frame_count_log_path_,
+                                      "# t0 t1 imu_received_between_images imu_used_for_fusion"
+                                      " dt_mean dt_std dt_min dt_max out_of_order_count gap_count a_norm_mean w_norm_mean"
+                                      " imu_buf_front_time imu_buf_back_time\n");
 }
 
 void Estimator::logImuFrameCount(double t0, double t1,
@@ -850,15 +843,16 @@ void Estimator::logImuFrameCount(double t0, double t1,
     if (!imu_frame_count_log_inited_)
         return;
 
-    imu_frame_count_log_ << std::fixed << std::setprecision(6)
-                         << t0 << " " << t1 << " "
-                         << imu_received_between_images << " "
-                         << imu_used_for_fusion << " "
-                         << dt_mean << " " << dt_std << " " << dt_min << " " << dt_max << " "
-                         << out_of_order_count << " " << gap_count << " "
-                         << a_norm_mean << " " << w_norm_mean << " "
-                         << imu_buf_front_time << " " << imu_buf_back_time << "\n";
-    imu_frame_count_log_.flush();
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(6)
+       << t0 << " " << t1 << " "
+       << imu_received_between_images << " "
+       << imu_used_for_fusion << " "
+       << dt_mean << " " << dt_std << " " << dt_min << " " << dt_max << " "
+       << out_of_order_count << " " << gap_count << " "
+       << a_norm_mean << " " << w_norm_mean << " "
+       << imu_buf_front_time << " " << imu_buf_back_time << "\n";
+    AsyncFileLogger::instance().write(imu_frame_count_log_path_, os.str());
 }
 
 void Estimator::initFirstIMUPose(vector<pair<double, Eigen::Vector3d>> &accVector)
@@ -1637,7 +1631,12 @@ void Estimator::optimization()
     TicToc t_whole, t_prepare;
     vector2double();
 
-    ceres::Problem problem;
+    // 复用 Ceres 上下文(含线程池): 默认每个 Problem 自带一个 Context, 每帧都会新建并销毁 num_threads-1 个工作线程
+    if (ceres_context_ == nullptr)
+        ceres_context_ = ceres::Context::Create();
+    ceres::Problem::Options problem_options;
+    problem_options.context = ceres_context_; // 不归 Problem 所有, Problem 析构不会销毁它
+    ceres::Problem problem(problem_options);
     ceres::LossFunction *loss_function;
     // loss_function = NULL;
     loss_function = new ceres::HuberLoss(1.0);

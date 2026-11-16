@@ -160,6 +160,8 @@ public:
     vector<Vector3d> key_poses;
     double initial_timestamp;
     EstimatorMargin *estimatorMargin{};
+    // 跨帧复用的 Ceres 上下文: 其中的线程池不再随每帧的 ceres::Problem 创建/销毁
+    ceres::Context *ceres_context_{nullptr};
 
     double para_Pose[WINDOW_SIZE + 1][SIZE_POSE];
     double para_SpeedBias[WINDOW_SIZE + 1][SIZE_SPEEDBIAS];
