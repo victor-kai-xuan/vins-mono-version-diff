@@ -160,6 +160,7 @@ public:
     vector<Vector3d> key_poses;
     double initial_timestamp;
     EstimatorMargin *estimatorMargin{};
+    std::atomic<bool> stop_processing_{false};
     // 跨帧复用的 Ceres 上下文: 其中的线程池不再随每帧的 ceres::Problem 创建/销毁
     ceres::Context *ceres_context_{nullptr};
 

@@ -11,7 +11,9 @@
 
 #include "feature_tracker.h"
 
+#include <algorithm>
 #include <filesystem>
+#include <utility>
 
 #include "../estimator/parameters.h"
 #include "../utility/vins_timing.h"
@@ -41,6 +43,7 @@ std::vector<cv::Point2f> FeatureTracker::convertUMatToPointVector(const cv::UMat
 {
     cv::Mat mat = umat.getMat(cv::ACCESS_READ);
     std::vector<cv::Point2f> result;
+    result.reserve(mat.rows);
 
     for (int i = 0; i < mat.rows; i++)
     {
@@ -84,7 +87,7 @@ double distance(cv::Point2f pt1, cv::Point2f pt2)
     return sqrt(dx * dx + dy * dy);
 }
 
-void reduceVector(vector<cv::Point2f> &v, vector<uchar> status)
+void reduceVector(vector<cv::Point2f> &v, const vector<uchar> &status)
 {
     int j = 0;
     for (int i = 0; i < int(v.size()); i++)
@@ -93,7 +96,7 @@ void reduceVector(vector<cv::Point2f> &v, vector<uchar> status)
     v.resize(j);
 }
 
-void reduceVector(vector<int> &v, vector<uchar> status)
+void reduceVector(vector<int> &v, const vector<uchar> &status)
 {
     int j = 0;
     for (int i = 0; i < int(v.size()); i++)
@@ -174,6 +177,11 @@ map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> FeatureTracker::trackIm
     */
     cur_pts.clear();
 
+#ifdef GPU_MODE
+    if (USE_GPU_ACC_FLOW)
+        cur_img.copyTo(cur_gpu_img);
+#endif
+
     if (prev_pts.size() > 0)
     {
         vector<uchar> status;
@@ -232,14 +240,12 @@ map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> FeatureTracker::trackIm
         else
         {
             TicToc t_og;
-            vector<float> err;
 
-            cv::UMat prev_umat = prev_img.getUMat(cv::ACCESS_READ);
-            cv::UMat cur_umat = cur_img.getUMat(cv::ACCESS_READ);
+            if (prev_gpu_img.empty())
+                prev_img.copyTo(prev_gpu_img);
             cv::Mat prev_pts_mat(prev_pts);
             cv::UMat prev_gpu_pts = prev_pts_mat.getUMat(cv::ACCESS_READ);
-            cv::Mat cur_pts_mat(cur_pts);
-            cv::UMat cur_gpu_pts = cur_pts_mat.getUMat(cv::ACCESS_READ);
+            cv::UMat cur_gpu_pts;
             cv::UMat gpu_status;
             if (hasPrediction)
             {
@@ -252,8 +258,8 @@ map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> FeatureTracker::trackIm
                 cur_gpu_pts = mat.getUMat(cv::ACCESS_READ);
 
                 cv::calcOpticalFlowPyrLK(
-                    prev_umat,
-                    cur_umat,
+                    prev_gpu_img,
+                    cur_gpu_img,
                     prev_gpu_pts,
                     cur_gpu_pts,
                     gpu_status,
@@ -263,48 +269,29 @@ map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> FeatureTracker::trackIm
                     cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 0.01),
                     cv::OPTFLOW_USE_INITIAL_FLOW);
 
-                vector<cv::Point2f> tmp_cur_pts(cur_gpu_pts.cols);
-                tmp_cur_pts = convertUMatToPointVector(cur_gpu_pts);
-                cur_pts = tmp_cur_pts;
-
-                vector<uchar> tmp_status(gpu_status.cols);
-                tmp_status = convertUMatToVector(gpu_status);
-                status = tmp_status;
-
-                int succ_num = 0;
-                // std::cout << "status size: " << status.size() << std::endl;
-                for (size_t i = 0; i < tmp_status.size(); i++)
-                {
-                    // printf("%c",status[i]);
-                    if (tmp_status[i])
-                        succ_num++;
-                }
+                status = convertUMatToVector(gpu_status);
+                const auto succ_num = std::count_if(status.begin(), status.end(),
+                                                   [](uchar tracked) { return tracked != 0; });
                 if (succ_num < 10)
                 {
                     cv::calcOpticalFlowPyrLK(
-                        prev_umat,
-                        cur_umat,
+                        prev_gpu_img,
+                        cur_gpu_img,
                         prev_gpu_pts,
                         cur_gpu_pts,
                         gpu_status,
                         cv::noArray(),
                         cv::Size(21, 21),
                         3);
-                    vector<cv::Point2f> tmp1_cur_pts(cur_gpu_pts.cols);
-                    tmp1_cur_pts = convertUMatToPointVector(cur_gpu_pts);
-                    cur_pts = tmp1_cur_pts;
-
-                    vector<uchar> tmp1_status(gpu_status.cols);
-                    tmp1_status = convertUMatToVector(gpu_status);
-                    status = tmp1_status;
+                    status = convertUMatToVector(gpu_status);
                 }
             }
             else
             {
                 TicToc t;
                 cv::calcOpticalFlowPyrLK(
-                    prev_umat,        // 前一帧图像
-                    cur_umat,         // 当前帧图像
+                    prev_gpu_img,     // 前一帧图像
+                    cur_gpu_img,      // 当前帧图像
                     prev_gpu_pts,     // 前一帧中的特征点
                     cur_gpu_pts,      // 当前帧中的跟踪点
                     gpu_status,       // 状态向量
@@ -314,22 +301,17 @@ map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> FeatureTracker::trackIm
                 gpu_count++;
                 append_feature_statistic(to_string(gpu_count) + "," + to_string(t.toc()) + "\n");
 
-                vector<cv::Point2f> tmp1_cur_pts(cur_gpu_pts.cols);
-                tmp1_cur_pts = convertUMatToPointVector(cur_gpu_pts);
-                cur_pts = tmp1_cur_pts;
-
-                vector<uchar> tmp1_status(gpu_status.cols);
-                tmp1_status = convertUMatToVector(gpu_status);
-                status = tmp1_status;
+                status = convertUMatToVector(gpu_status);
             }
+            cur_pts = convertUMatToPointVector(cur_gpu_pts);
             // std::cout << "status size: " << status.size() << std::endl;
             if (FLOW_BACK)
             {
                 cv::UMat reverse_gpu_status;
                 cv::UMat reverse_gpu_pts = prev_gpu_pts.clone();
                 cv::calcOpticalFlowPyrLK(
-                    cur_umat,           // 当前帧图像
-                    prev_umat,          // 前一帧图像
+                    cur_gpu_img,        // 当前帧图像
+                    prev_gpu_img,       // 前一帧图像
                     cur_gpu_pts,        // 当前帧中的跟踪点
                     reverse_gpu_pts,    // 前一帧中的反向跟踪点
                     reverse_gpu_status, // 反向状态向量
@@ -340,11 +322,8 @@ map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> FeatureTracker::trackIm
                     cv::OPTFLOW_USE_INITIAL_FLOW // 使用初始估计
                 );
 
-                vector<cv::Point2f> reverse_pts(reverse_gpu_pts.cols);
-                reverse_pts = convertUMatToPointVector(reverse_gpu_pts);
-
-                vector<uchar> reverse_status(reverse_gpu_status.cols);
-                reverse_status = convertUMatToVector(reverse_gpu_status);
+                auto reverse_pts = convertUMatToPointVector(reverse_gpu_pts);
+                const auto reverse_status = convertUMatToVector(reverse_gpu_status);
 
                 for (size_t i = 0; i < status.size(); i++)
                 {
@@ -420,12 +399,13 @@ map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> FeatureTracker::trackIm
                 if (mask.type() != CV_8UC1)
                     cout << "mask type wrong " << endl;
                 TicToc t_g;
-                cv::UMat cur_umat = cur_img.getUMat(cv::ACCESS_READ);
+                if (!USE_GPU_ACC_FLOW)
+                    cur_img.copyTo(cur_gpu_img);
                 cv::UMat mask_umat = mask.getUMat(cv::ACCESS_READ);
                 cv::UMat n_pts_gpu;
 
                 cv::goodFeaturesToTrack(
-                    cur_umat,                                   // 输入图像
+                    cur_gpu_img,                                // 输入图像
                     n_pts_gpu,                                  // 输出角点
                     MAX_CNT - static_cast<int>(cur_pts.size()), // 最大角点数
                     0.01,                                       // 质量等级
@@ -500,18 +480,16 @@ map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> FeatureTracker::trackIm
             else
             {
                 TicToc t_og1;
-                vector<float> err;
 
-                cv::UMat cur_umat = cur_img.getUMat(cv::ACCESS_READ);
-                cv::UMat right_umat = rightImg.getUMat(cv::ACCESS_READ);
+                rightImg.copyTo(right_gpu_img);
                 cv::Mat cur_pts_mat(cur_pts);
                 cv::UMat cur_gpu_pts = cur_pts_mat.getUMat(cv::ACCESS_READ);
                 cv::UMat cur_right_gpu_pts;
                 cv::UMat gpu_status;
                 // 使用OpenCL加速的光流计算
                 cv::calcOpticalFlowPyrLK(
-                    cur_umat,          // 第一幅图像
-                    right_umat,        // 第二幅图像
+                    cur_gpu_img,       // 第一幅图像
+                    right_gpu_img,     // 第二幅图像
                     cur_gpu_pts,       // 第一幅图像中的特征点
                     cur_right_gpu_pts, // 第二幅图像中的对应点
                     gpu_status,        // 状态向量
@@ -520,21 +498,16 @@ map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> FeatureTracker::trackIm
                     5                  // 金字塔层数
                 );
 
-                vector<cv::Point2f> tmp_cur_right_pts(cur_right_gpu_pts.cols);
-                tmp_cur_right_pts = convertUMatToPointVector(cur_right_gpu_pts);
-                cur_right_pts = tmp_cur_right_pts;
-
-                vector<uchar> tmp_status(gpu_status.cols);
-                tmp_status = convertUMatToVector(gpu_status);
-                status = tmp_status;
+                cur_right_pts = convertUMatToPointVector(cur_right_gpu_pts);
+                status = convertUMatToVector(gpu_status);
 
                 if (FLOW_BACK)
                 {
                     cv::UMat reverseLeft_gpu_Pts;
                     cv::UMat status_gpu_RightLeft;
                     cv::calcOpticalFlowPyrLK(
-                        right_umat,           // 第一幅图像（右图）
-                        cur_umat,             // 第二幅图像（左图）
+                        right_gpu_img,        // 第一幅图像（右图）
+                        cur_gpu_img,          // 第二幅图像（左图）
                         cur_right_gpu_pts,    // 右图中的特征点
                         reverseLeft_gpu_Pts,  // 左图中的对应点
                         status_gpu_RightLeft, // 状态向量
@@ -581,6 +554,12 @@ map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> FeatureTracker::trackIm
         drawTrack(cur_img, rightImg, ids, cur_pts, cur_right_pts, prevLeftPtsMap);
 
     prev_img = cur_img;
+#ifdef GPU_MODE
+    if (USE_GPU_ACC_FLOW)
+        std::swap(prev_gpu_img, cur_gpu_img);
+    else
+        prev_gpu_img.release();
+#endif
     prev_pts = cur_pts;
     prev_un_pts = cur_un_pts;
     prev_un_pts_map = cur_un_pts_map;

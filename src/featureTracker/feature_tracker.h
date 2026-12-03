@@ -42,8 +42,8 @@ using namespace Eigen;
 #define ROS_ERROR RCUTILS_LOG_ERROR
 
 bool inBorder(const cv::Point2f &pt);
-void reduceVector(vector<cv::Point2f> &v, vector<uchar> status);
-void reduceVector(vector<int> &v, vector<uchar> status);
+void reduceVector(vector<cv::Point2f> &v, const vector<uchar> &status);
+void reduceVector(vector<int> &v, const vector<uchar> &status);
 
 class FeatureTracker
 {
@@ -104,4 +104,9 @@ public:
     int gpu_count = 0;
     double gpu_corner_meanTime = 0;
     double gpu_klt_meanTime = 0;
+
+private:
+#ifdef GPU_MODE
+    cv::UMat prev_gpu_img, cur_gpu_img, right_gpu_img;
+#endif
 };

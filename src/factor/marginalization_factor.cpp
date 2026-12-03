@@ -13,8 +13,8 @@ void ResidualBlockInfo::Evaluate()
 {
     residuals.resize(cost_function->num_residuals());
 
-    std::vector<int> block_sizes = cost_function->parameter_block_sizes();
-    raw_jacobians = new double *[block_sizes.size()];
+    const auto &block_sizes = cost_function->parameter_block_sizes();
+    std::vector<double *> raw_jacobians(block_sizes.size());
     jacobians.resize(block_sizes.size());
 
     for (int i = 0; i < static_cast<int>(block_sizes.size()); i++)
@@ -23,7 +23,7 @@ void ResidualBlockInfo::Evaluate()
         raw_jacobians[i] = jacobians[i].data();
         // dim += block_sizes[i] == 7 ? 6 : block_sizes[i];
     }
-    cost_function->Evaluate(parameter_blocks.data(), residuals.data(), raw_jacobians);
+    cost_function->Evaluate(parameter_blocks.data(), residuals.data(), raw_jacobians.data());
 
     // std::vector<int> tmp_idx(block_sizes.size());
     // Eigen::MatrixXd tmp(dim, dim);
@@ -81,22 +81,12 @@ MarginalizationInfo::~MarginalizationInfo()
 {
     // ROS_WARN("release marginlizationinfo");
 
-    for (auto it = parameter_block_data.begin(); it != parameter_block_data.end(); ++it)
+    for (const auto &block : parameter_block_data)
+        delete[] block.second;
+    for (auto *factor : factors)
     {
-        delete it->second;
-        it->second = nullptr;
-    }
-
-    for (int i = 0; i < (int)factors.size(); i++)
-    {
-
-        delete[] factors[i]->raw_jacobians;
-        factors[i]->raw_jacobians = nullptr;
-
-        delete factors[i]->cost_function;
-        factors[i]->cost_function = nullptr;
-
-        factors[i] = nullptr;
+        delete factor->cost_function;
+        delete factor;
     }
 }
 
@@ -105,7 +95,7 @@ void MarginalizationInfo::addResidualBlockInfo(ResidualBlockInfo *residual_block
     factors.emplace_back(residual_block_info);
 
     std::vector<double *> &parameter_blocks = residual_block_info->parameter_blocks;
-    std::vector<int> parameter_block_sizes = residual_block_info->cost_function->parameter_block_sizes();
+    const auto &parameter_block_sizes = residual_block_info->cost_function->parameter_block_sizes();
 
     for (int i = 0; i < static_cast<int>(residual_block_info->parameter_blocks.size()); i++)
     {
@@ -121,21 +111,17 @@ void MarginalizationInfo::addResidualBlockInfo(ResidualBlockInfo *residual_block
     }
 }
 
-MarginalizationInfo4Mul::MarginalizationInfo4Mul(std::vector<ResidualBlockInfo *> _factors,
+MarginalizationInfo4Mul::MarginalizationInfo4Mul(const std::vector<ResidualBlockInfo *> &_factors,
                                                  int _m, int _n,
-                                                 std::unordered_map<long, int> _parameter_block_size,
-                                                 std::unordered_map<long, int> _parameter_block_idx)
+                                                 const std::unordered_map<long, int> &_parameter_block_size,
+                                                 const std::unordered_map<long, int> &_parameter_block_idx)
+    : m(_m), n(_n), parameter_block_size(_parameter_block_size),
+      parameter_block_idx(_parameter_block_idx)
 {
-    for (int i = 0; i < _factors.size(); i++)
-    {
-        ResidualBlockInfo4Mul residuBlock(_factors[i]);
-        factors.push_back(residuBlock);
-    }
-
-    m = _m;
-    n = _n;
-    parameter_block_size = _parameter_block_size;
-    parameter_block_idx = _parameter_block_idx;
+    factors.reserve(_factors.size());
+    // The estimator retains the parameter metadata, while the worker consumes the linearization.
+    for (auto *factor : _factors)
+        factors.emplace_back(*factor);
 }
 
 int MarginalizationInfo4Mul::localSize(int size) const
@@ -150,32 +136,27 @@ int MarginalizationInfo4Mul::globalSize(int size) const
 
 void *ThreadsConstructA4Mul(void *threadsstruct)
 {
-    ThreadsStruct4Mul *p = ((ThreadsStruct4Mul *)threadsstruct);
-    for (auto it : p->sub_factors)
+    auto *p = static_cast<ThreadsStruct4Mul *>(threadsstruct);
+    const auto &info = *p->info;
+    for (size_t factor_index = p->worker_index; factor_index < info.factors.size(); factor_index += NUM_THREADS)
     {
+        const auto &it = info.factors[factor_index];
         for (int i = 0; i < static_cast<int>(it.parameter_blocks.size()); i++)
         {
-            int idx_i = p->parameter_block_idx[it.parameter_blocks[i]];
-            int size_i = p->parameter_block_size[it.parameter_blocks[i]];
-            if (size_i == 7)
-                size_i = 6;
-            Eigen::MatrixXd jacobian_i = it.jacobians[i].leftCols(size_i);
+            const int idx_i = info.parameter_block_idx.at(it.parameter_blocks[i]);
+            const int size_i = info.localSize(info.parameter_block_size.at(it.parameter_blocks[i]));
+            const auto jacobian_i = it.jacobians[i].leftCols(size_i);
             for (int j = i; j < static_cast<int>(it.parameter_blocks.size()); j++)
             {
-                int idx_j = p->parameter_block_idx[it.parameter_blocks[j]];
-                int size_j = p->parameter_block_size[it.parameter_blocks[j]];
-                if (size_j == 7)
-                    size_j = 6;
-                Eigen::MatrixXd jacobian_j = it.jacobians[j].leftCols(size_j);
-                if (i == j)
-                    p->A.block(idx_i, idx_j, size_i, size_j) += jacobian_i.transpose() * jacobian_j;
-                else
-                {
-                    p->A.block(idx_i, idx_j, size_i, size_j) += jacobian_i.transpose() * jacobian_j;
-                    p->A.block(idx_j, idx_i, size_j, size_i) = p->A.block(idx_i, idx_j, size_i, size_j).transpose();
-                }
+                const int idx_j = info.parameter_block_idx.at(it.parameter_blocks[j]);
+                const int size_j = info.localSize(info.parameter_block_size.at(it.parameter_blocks[j]));
+                const auto jacobian_j = it.jacobians[j].leftCols(size_j);
+                auto block = p->A.block(idx_i, idx_j, size_i, size_j);
+                block.noalias() += jacobian_i.transpose() * jacobian_j;
+                if (i != j)
+                    p->A.block(idx_j, idx_i, size_j, size_i) = block.transpose();
             }
-            p->b.segment(idx_i, size_i) += jacobian_i.transpose() * it.residuals;
+            p->b.segment(idx_i, size_i).noalias() += jacobian_i.transpose() * it.residuals;
         }
     }
     return threadsstruct;
@@ -216,31 +197,25 @@ void MarginalizationInfo4Mul::marginalize()
 
     TicToc t_thread_summing;
     pthread_t tids[NUM_THREADS];
+    bool started[NUM_THREADS]{};
     ThreadsStruct4Mul threadsstruct[NUM_THREADS];
-    int i = 0;
-    for (auto it : factors)
-    {
-        threadsstruct[i].sub_factors.push_back(it);
-        i++;
-        i = i % NUM_THREADS;
-    }
     for (int i = 0; i < NUM_THREADS; i++)
     {
-        TicToc zero_matrix;
+        threadsstruct[i].info = this;
+        threadsstruct[i].worker_index = i;
         threadsstruct[i].A = Eigen::MatrixXd::Zero(pos, pos);
         threadsstruct[i].b = Eigen::VectorXd::Zero(pos);
-        threadsstruct[i].parameter_block_size = parameter_block_size;
-        threadsstruct[i].parameter_block_idx = parameter_block_idx;
-        int ret = pthread_create(&tids[i], NULL, ThreadsConstructA4Mul, (void *)&(threadsstruct[i]));
-        if (ret != 0)
+        started[i] = pthread_create(&tids[i], nullptr, ThreadsConstructA4Mul, &threadsstruct[i]) == 0;
+        if (!started[i])
         {
-            ROS_WARN("pthread_create error");
-            // ROS_BREAK();
+            ROS_WARN("marginalization worker creation failed, computing its blocks inline");
+            ThreadsConstructA4Mul(&threadsstruct[i]);
         }
     }
     for (int i = NUM_THREADS - 1; i >= 0; i--)
     {
-        pthread_join(tids[i], NULL);
+        if (started[i])
+            pthread_join(tids[i], nullptr);
         A += threadsstruct[i].A;
         b += threadsstruct[i].b;
     }
@@ -284,7 +259,7 @@ void MarginalizationInfo::preMarginalize()
     {
         it->Evaluate();
 
-        std::vector<int> block_sizes = it->cost_function->parameter_block_sizes();
+        const auto &block_sizes = it->cost_function->parameter_block_sizes();
 
         for (int i = 0; i < static_cast<int>(block_sizes.size()); i++)
         {
@@ -322,8 +297,8 @@ void MarginalizationInfo::setParameters(int marginalization_m,
 
 void MarginalizationInfo::setParameters(Eigen::MatrixXd marginalization_linearized_jacobians, Eigen::VectorXd marginalization_linearized_residuals)
 {
-    linearized_jacobians = marginalization_linearized_jacobians;
-    linearized_residuals = marginalization_linearized_residuals;
+    linearized_jacobians = std::move(marginalization_linearized_jacobians);
+    linearized_residuals = std::move(marginalization_linearized_residuals);
 }
 
 int MarginalizationInfo::localSize(int size) const

@@ -220,6 +220,9 @@ Estimator::Estimator() : f_manager{Rs}
 
 Estimator::~Estimator()
 {
+    stop_processing_.store(true, std::memory_order_relaxed);
+    if (processThread.joinable())
+        processThread.join();
     delete estimatorMargin;
 
     if (!imu_frame_count_log_path_.empty())
@@ -228,24 +231,21 @@ Estimator::~Estimator()
     drift_log_close();
     AsyncFileLogger::instance().flush();
 
-    if (MULTIPLE_THREAD)
-    {
-        processThread.join();
-        printf("join thread \n");
-    }
-
     delete ceres_context_; // 后端线程已退出, 不会再用到
 }
 
 void Estimator::clearState()
 {
     mProcess.lock();
-    while (!accBuf.empty())
-        accBuf.pop();
-    while (!gyrBuf.empty())
-        gyrBuf.pop();
-    while (!featureBuf.empty())
-        featureBuf.pop();
+    {
+        std::lock_guard<std::mutex> lock(mBuf);
+        while (!accBuf.empty())
+            accBuf.pop();
+        while (!gyrBuf.empty())
+            gyrBuf.pop();
+        while (!featureBuf.empty())
+            featureBuf.pop();
+    }
 
     imu_received_total_.store(0, std::memory_order_relaxed);
     imu_received_total_at_last_image_ = 0;
@@ -308,11 +308,7 @@ void Estimator::clearState()
     if (MULTIPLE_THREAD)
     {
         if (estimatorMargin != nullptr)
-        {
-            estimatorMargin->mMarginalization.lock();
             estimatorMargin->clearState();
-            estimatorMargin->mMarginalization.unlock();
-        }
         if (last_marginalization_info != nullptr)
         {
             delete last_marginalization_info;
@@ -377,13 +373,9 @@ void Estimator::setParameter()
     if (MULTIPLE_THREAD && !initThreadFlag)
     {
         initThreadFlag = true;
+        estimatorMargin = new EstimatorMargin();
         processThread = std::thread(&Estimator::processMeasurements, this);
         Utility::set_thread_affinity(processThread.native_handle(), {4, 5, 6, 7});
-    }
-
-    if (MULTIPLE_THREAD)
-    {
-        estimatorMargin = new EstimatorMargin();
         pthread_setname_np(processThread.native_handle(), "vins_backend");
     }
     mProcess.unlock();
@@ -446,20 +438,12 @@ void Estimator::inputImage(double t, const cv::Mat &_img, const cv::Mat &_img1)
         pubTrackImage(imgTrack, t);
     }
 
-    if (MULTIPLE_THREAD)
     {
-        //if (inputImageCnt % 2 == 0)
-        //{
-            mBuf.lock();
-            featureBuf.push(make_pair(t, featureFrame));
-            mBuf.unlock();
-        //}
+        std::lock_guard<std::mutex> lock(mBuf);
+        featureBuf.emplace(t, std::move(featureFrame));
     }
-    else
+    if (!MULTIPLE_THREAD)
     {
-        mBuf.lock();
-        featureBuf.push(make_pair(t, featureFrame));
-        mBuf.unlock();
         TicToc processTime;
         processMeasurements();
         VINS_TIMING_MS("processMeasurements (single-thread)", processTime.toc());
@@ -547,33 +531,24 @@ bool Estimator::IMUAvailable(double t)
 
 void Estimator::processMeasurements()
 {
-    while (1)
+    while (!stop_processing_.load(std::memory_order_relaxed))
     {
         // cout << "[processMeasurements]  loop - start" << endl;
 
-        pair<double, map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>>> feature;
         vector<pair<double, Eigen::Vector3d>> accVector, gyrVector;
+        std::unique_lock<std::mutex> buffer_lock(mBuf);
         if (!featureBuf.empty())
         {
-            // cout << "1" << endl;
-            feature = featureBuf.front();
-            curTime = feature.first + td;
-            // std::cout << "t0: " << std::fixed << curTime << std::endl;
-            while (1)
+            curTime = featureBuf.front().first + td;
+            if (USE_IMU && !IMUAvailable(curTime))
             {
-                if ((!USE_IMU || IMUAvailable(feature.first + td)))
-                    break;
-                else
-                {
-                    printf("wait for imu ... \n");
-                    if (!MULTIPLE_THREAD)
-                        return;
-                    std::chrono::milliseconds dura(5);
-                    std::this_thread::sleep_for(dura);
-                }
+                buffer_lock.unlock();
+                printf("wait for imu ... \n");
+                if (!MULTIPLE_THREAD)
+                    return;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
             }
-            // cout << "2" << endl;
-            mBuf.lock();
             if (USE_IMU)
             {
                 // cout << "2-1)" << endl;
@@ -584,7 +559,6 @@ void Estimator::processMeasurements()
                     {
                         // Drop this image/feature frame; wait until IMU coverage is sufficient.
                         featureBuf.pop();
-                        mBuf.unlock();
                         prevTime = curTime;
                         continue;
                     }
@@ -701,8 +675,9 @@ void Estimator::processMeasurements()
                 // cout << "2-2)" << endl;
             }
 
+            auto feature = std::move(featureBuf.front());
             featureBuf.pop();
-            mBuf.unlock();
+            buffer_lock.unlock();
 
             // cout << "3" << endl;
             if (USE_IMU)
@@ -763,6 +738,8 @@ void Estimator::processMeasurements()
 
             // ROS_INFO("Frame count:%d", frame_count);
         }
+        else
+            buffer_lock.unlock();
         // cout << "[processMeasurements]  loop - end" << endl;
 
         if (!MULTIPLE_THREAD)
@@ -1637,6 +1614,7 @@ void Estimator::optimization()
     ceres::Problem::Options problem_options;
     problem_options.context = ceres_context_; // 不归 Problem 所有, Problem 析构不会销毁它
     ceres::Problem problem(problem_options);
+    auto *local_parameterization = new PoseLocalParameterization();
     ceres::LossFunction *loss_function;
     // loss_function = NULL;
     loss_function = new ceres::HuberLoss(1.0);
@@ -1644,7 +1622,6 @@ void Estimator::optimization()
     // ceres::LossFunction* loss_function = new ceres::HuberLoss(1.0);
     for (int i = 0; i < frame_count + 1; i++)
     {
-        ceres::LocalParameterization *local_parameterization = new PoseLocalParameterization();
         problem.AddParameterBlock(para_Pose[i], SIZE_POSE, local_parameterization);
         if (USE_IMU)
             problem.AddParameterBlock(para_SpeedBias[i], SIZE_SPEEDBIAS);
@@ -1654,7 +1631,6 @@ void Estimator::optimization()
 
     for (int i = 0; i < NUM_OF_CAM; i++)
     {
-        ceres::LocalParameterization *local_parameterization = new PoseLocalParameterization();
         problem.AddParameterBlock(para_Ex_Pose[i], SIZE_POSE, local_parameterization);
         if ((ESTIMATE_EXTRINSIC && frame_count == WINDOW_SIZE && Vs[0].norm() > 0.2) || openExEstimation)
         {
@@ -1672,44 +1648,13 @@ void Estimator::optimization()
     if (!ESTIMATE_TD || Vs[0].norm() < 0.2)
         problem.SetParameterBlockConstant(para_Td[0]);
 
-    if (MULTIPLE_THREAD)
-    {
-        while (1)
-        {
-            if (firstMargin)
-            {
-                break;
-            }
-            if (estimatorMargin->lastMarginHasDone.load() == true)
-            {
-                if (last_marginalization_info && last_marginalization_info->valid)
-                {
-                    estimatorMargin->mMarginalization.lock();
-                    last_marginalization_info->setParameters(estimatorMargin->linearized_jacobians,
-                                                             estimatorMargin->linearized_residuals);
-                    estimatorMargin->mMarginalization.unlock();
-                }
-                break;
-            }
-        }
+    if (MULTIPLE_THREAD && !firstMargin)
+        estimatorMargin->waitForResult(last_marginalization_info);
 
-        if (last_marginalization_info && last_marginalization_info->valid)
-        {
-            // construct new marginlization_factor
-            MarginalizationFactor *marginalization_factor = new MarginalizationFactor(last_marginalization_info);
-            problem.AddResidualBlock(marginalization_factor, NULL,
-                                     last_marginalization_parameter_blocks);
-        }
-    }
-    else
+    if (last_marginalization_info && last_marginalization_info->valid)
     {
-        if (last_marginalization_info && last_marginalization_info->valid)
-        {
-            // construct new marginlization_factor
-            MarginalizationFactor *marginalization_factor = new MarginalizationFactor(last_marginalization_info);
-            problem.AddResidualBlock(marginalization_factor, NULL,
-                                     last_marginalization_parameter_blocks);
-        }
+        auto *marginalization_factor = new MarginalizationFactor(last_marginalization_info);
+        problem.AddResidualBlock(marginalization_factor, nullptr, last_marginalization_parameter_blocks);
     }
 
     if (USE_IMU)
@@ -1922,11 +1867,8 @@ void Estimator::optimization()
 
             marginalization_info->calMN();
 
-            estimatorMargin->mMarginalization.lock();
             estimatorMargin->setParameters(marginalization_info->factors, marginalization_info->m, marginalization_info->n,
                                            marginalization_info->parameter_block_size, marginalization_info->parameter_block_idx);
-            estimatorMargin->marginStart = true;
-            estimatorMargin->mMarginalization.unlock();
             firstMargin = false;
 
             vector<double *> parameter_blocks = marginalization_info->getParameterBlocks(addr_shift);
@@ -1991,11 +1933,8 @@ void Estimator::optimization()
 
                 marginalization_info->calMN();
 
-                estimatorMargin->mMarginalization.lock();
                 estimatorMargin->setParameters(marginalization_info->factors, marginalization_info->m, marginalization_info->n,
                                                marginalization_info->parameter_block_size, marginalization_info->parameter_block_idx);
-                estimatorMargin->marginStart = true;
-                estimatorMargin->mMarginalization.unlock();
                 firstMargin = false;
 
                 vector<double *> parameter_blocks = marginalization_info->getParameterBlocks(addr_shift);

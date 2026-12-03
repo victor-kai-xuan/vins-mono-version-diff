@@ -14,6 +14,7 @@
 #include <map>
 #include <thread>
 #include <mutex>
+#include <utility>
 #include <rclcpp/rclcpp.hpp>
 #include <cv_bridge/cv_bridge.hpp>
 #include <opencv2/opencv.hpp>
@@ -78,24 +79,9 @@ void img1_callback(const sensor_msgs::msg::Image::SharedPtr img_msg)
 // cv::Mat getImageFromMsg(const sensor_msgs::msg::Image::SharedPtr img_msg)
 cv::Mat getImageFromMsg(const sensor_msgs::msg::Image::ConstPtr &img_msg)
 {
-    cv_bridge::CvImageConstPtr ptr;
     if (img_msg->encoding == "8UC1")
-    {
-        sensor_msgs::msg::Image img;
-        img.header = img_msg->header;
-        img.height = img_msg->height;
-        img.width = img_msg->width;
-        img.is_bigendian = img_msg->is_bigendian;
-        img.step = img_msg->step;
-        img.data = img_msg->data;
-        img.encoding = "mono8";
-        ptr = cv_bridge::toCvCopy(img, sensor_msgs::image_encodings::MONO8);
-    }
-    else
-        ptr = cv_bridge::toCvCopy(img_msg, sensor_msgs::image_encodings::MONO8);
-
-    cv::Mat img = ptr->image.clone();
-    return img;
+        return cv_bridge::toCvCopy(img_msg)->image;
+    return cv_bridge::toCvCopy(img_msg, sensor_msgs::image_encodings::MONO8)->image;
 }
 
 // extract images with same timestamp from two topics
@@ -105,68 +91,72 @@ void sync_process()
     {
         if (STEREO)
         {
-            cv::Mat image0, image1;
-            std_msgs::msg::Header header;
+            sensor_msgs::msg::Image::ConstPtr message0, message1;
             double time = 0;
-            m_buf.lock();
-            if (!img0_buf.empty() && !img1_buf.empty())
             {
-                double time0 = img0_buf.front()->header.stamp.sec + img0_buf.front()->header.stamp.nanosec * (1e-9);
-                double time1 = img1_buf.front()->header.stamp.sec + img1_buf.front()->header.stamp.nanosec * (1e-9);
+                std::lock_guard<std::mutex> lock(m_buf);
+                if (!img0_buf.empty() && !img1_buf.empty())
+                {
+                    const auto &stamp0 = img0_buf.front()->header.stamp;
+                    const auto &stamp1 = img1_buf.front()->header.stamp;
+                    const double time0 = stamp0.sec + stamp0.nanosec * 1e-9;
+                    const double time1 = stamp1.sec + stamp1.nanosec * 1e-9;
 
-                // 0.003s sync tolerance
-                if (time0 < time1 - 0.01)
-                {
-                    img0_buf.pop();
-                    printf("throw img0\n");
-                }
-                else if (time0 > time1 + 0.01)
-                {
-                    img1_buf.pop();
-                    printf("throw img1\n");
-                }
-                else
-                {
-                    time = img0_buf.front()->header.stamp.sec + img0_buf.front()->header.stamp.nanosec * (1e-9);
-                    header = img0_buf.front()->header;
-                    image0 = getImageFromMsg(img0_buf.front());
-                    img0_buf.pop();
-                    image1 = getImageFromMsg(img1_buf.front());
-                    img1_buf.pop();
-                    // printf("find img0 and img1\n");
-
-                    // std::cout << std::fixed << img0_buf.front()->header.stamp.sec + img0_buf.front()->header.stamp.nanosec * (1e-9) << std::endl;
-                    // assert(0);
+                    if (time0 < time1 - 0.01)
+                    {
+                        img0_buf.pop();
+                        printf("throw img0\n");
+                    }
+                    else if (time0 > time1 + 0.01)
+                    {
+                        img1_buf.pop();
+                        printf("throw img1\n");
+                    }
+                    else
+                    {
+                        time = time0;
+                        message0 = std::move(img0_buf.front());
+                        message1 = std::move(img1_buf.front());
+                        img0_buf.pop();
+                        img1_buf.pop();
+                    }
                 }
             }
-            m_buf.unlock();
 
-            if (!image0.empty())
+            if (message0)
             {
-                TicToc t_sync_frame;
-                estimator.inputImage(time, image0, image1);
-                VINS_TIMING_MS("sync inputImage (decode+track)", t_sync_frame.toc());
+                const cv::Mat image0 = getImageFromMsg(message0);
+                const cv::Mat image1 = getImageFromMsg(message1);
+                if (!image0.empty())
+                {
+                    TicToc t_sync_frame;
+                    estimator.inputImage(time, image0, image1);
+                    VINS_TIMING_MS("sync inputImage (decode+track)", t_sync_frame.toc());
+                }
             }
         }
         else
         {
-            cv::Mat image;
-            std_msgs::msg::Header header;
-            double time = 0;
-            m_buf.lock();
-            if (!img0_buf.empty())
+            sensor_msgs::msg::Image::ConstPtr message;
             {
-                time = img0_buf.front()->header.stamp.sec + img0_buf.front()->header.stamp.nanosec * (1e-9);
-                header = img0_buf.front()->header;
-                image = getImageFromMsg(img0_buf.front());
-                img0_buf.pop();
+                std::lock_guard<std::mutex> lock(m_buf);
+                if (!img0_buf.empty())
+                {
+                    message = std::move(img0_buf.front());
+                    img0_buf.pop();
+                }
             }
-            m_buf.unlock();
-            if (!image.empty())
+            if (message)
             {
-                TicToc t_sync_frame;
-                estimator.inputImage(time, image);
-                VINS_TIMING_MS("sync inputImage mono", t_sync_frame.toc());
+                const cv::Mat image = getImageFromMsg(message);
+                if (!image.empty())
+                {
+                    const auto &stamp = message->header.stamp;
+                    const double time = stamp.sec + stamp.nanosec * 1e-9;
+                    TicToc t_sync_frame;
+                    estimator.inputImage(time, image);
+                    VINS_TIMING_MS("sync inputImage mono", t_sync_frame.toc());
+                }
             }
         }
 

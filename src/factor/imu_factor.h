@@ -27,7 +27,10 @@ class IMUFactor : public ceres::SizedCostFunction<15, 7, 9, 7, 9>
 {
   public:
     IMUFactor() = delete;
-    IMUFactor(IntegrationBase* _pre_integration):pre_integration(_pre_integration)
+    explicit IMUFactor(IntegrationBase *integration)
+        : pre_integration(integration),
+          sqrt_info(Eigen::LLT<Eigen::Matrix<double, 15, 15>>(
+              integration->covariance.inverse()).matrixL().transpose())
     {
     }
     virtual bool Evaluate(double const *const *parameters, double *residuals, double **jacobians) const
@@ -75,8 +78,6 @@ class IMUFactor : public ceres::SizedCostFunction<15, 7, 9, 7, 9>
         residual = pre_integration->evaluate(Pi, Qi, Vi, Bai, Bgi,
                                             Pj, Qj, Vj, Baj, Bgj);
 
-        Eigen::Matrix<double, 15, 15> sqrt_info = Eigen::LLT<Eigen::Matrix<double, 15, 15>>(pre_integration->covariance.inverse()).matrixL().transpose();
-        //sqrt_info.setIdentity();
         residual = sqrt_info * residual;
 
         if (jacobians)
@@ -199,5 +200,7 @@ class IMUFactor : public ceres::SizedCostFunction<15, 7, 9, 7, 9>
     //void checkJacobian(double **parameters);
     IntegrationBase* pre_integration;
 
+private:
+    const Eigen::Matrix<double, 15, 15> sqrt_info;
 };
 

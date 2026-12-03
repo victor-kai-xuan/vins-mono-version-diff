@@ -15,6 +15,7 @@
 #include <pthread.h>
 #include <ceres/ceres.h>
 #include <unordered_map>
+#include <utility>
 
 #include "../utility/utility.h"
 #include "../utility/tic_toc.h"
@@ -30,7 +31,8 @@ const int NUM_THREADS = 4;
 struct ResidualBlockInfo
 {
     ResidualBlockInfo(ceres::CostFunction *_cost_function, ceres::LossFunction *_loss_function, std::vector<double *> _parameter_blocks, std::vector<int> _drop_set)
-        : cost_function(_cost_function), loss_function(_loss_function), parameter_blocks(_parameter_blocks), drop_set(_drop_set) {}
+        : cost_function(_cost_function), loss_function(_loss_function),
+          parameter_blocks(std::move(_parameter_blocks)), drop_set(std::move(_drop_set)) {}
 
     void Evaluate();
 
@@ -39,7 +41,6 @@ struct ResidualBlockInfo
     std::vector<double *> parameter_blocks;
     std::vector<int> drop_set;
 
-    double **raw_jacobians;
     std::vector<Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> jacobians;
     Eigen::VectorXd residuals;
 
@@ -51,51 +52,27 @@ struct ResidualBlockInfo
 
 struct ResidualBlockInfo4Mul
 {
-    ResidualBlockInfo4Mul(std::vector<double *> _parameter_blocks,
-                          std::vector<int> _drop_set,
-                          std::vector<Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> _jacobians,
-                          Eigen::VectorXd _residuals)
+    explicit ResidualBlockInfo4Mul(ResidualBlockInfo &block)
+        : jacobians(std::move(block.jacobians)), residuals(std::move(block.residuals))
     {
-        for (int i = 0; i < _parameter_blocks.size(); i++)
-        {
-            parameter_blocks.push_back(reinterpret_cast<long>(_parameter_blocks[i]));
-        }
-
-        drop_set = _drop_set;
-        jacobians = _jacobians;
-        residuals = _residuals;
-    }
-
-    ResidualBlockInfo4Mul(ResidualBlockInfo *residualBlock)
-    {
-        for (int i = 0; i < residualBlock->parameter_blocks.size(); i++)
-        {
-            parameter_blocks.push_back(reinterpret_cast<long>(residualBlock->parameter_blocks[i]));
-        }
-
-        drop_set = residualBlock->drop_set;
-        jacobians = residualBlock->jacobians;
-        residuals = residualBlock->residuals;
+        parameter_blocks.reserve(block.parameter_blocks.size());
+        for (const double *address : block.parameter_blocks)
+            parameter_blocks.push_back(reinterpret_cast<long>(address));
     }
 
     std::vector<long> parameter_blocks;
-    std::vector<int> drop_set;
     std::vector<Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> jacobians;
     Eigen::VectorXd residuals;
 
-    int localSize(int size)
-    {
-        return size == 7 ? 6 : size;
-    }
 };
 
 class MarginalizationInfo4Mul
 {
 public:
-    MarginalizationInfo4Mul(std::vector<ResidualBlockInfo *> _factors,
+    MarginalizationInfo4Mul(const std::vector<ResidualBlockInfo *> &_factors,
                             int _m, int _n,
-                            std::unordered_map<long, int> _parameter_block_size,
-                            std::unordered_map<long, int> _parameter_block_idx);
+                            const std::unordered_map<long, int> &_parameter_block_size,
+                            const std::unordered_map<long, int> &_parameter_block_idx);
     int localSize(int size) const;
     int globalSize(int size) const;
     void marginalize();
@@ -120,11 +97,10 @@ struct ThreadsStruct
 
 struct ThreadsStruct4Mul
 {
-    std::vector<ResidualBlockInfo4Mul> sub_factors;
+    const MarginalizationInfo4Mul *info;
+    size_t worker_index;
     Eigen::MatrixXd A;
     Eigen::VectorXd b;
-    std::unordered_map<long, int> parameter_block_size; // global size
-    std::unordered_map<long, int> parameter_block_idx;  // local size
 };
 
 class MarginalizationInfo

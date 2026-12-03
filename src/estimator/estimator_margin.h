@@ -2,9 +2,9 @@
 
 #include <thread>
 #include <mutex>
+#include <condition_variable>
+#include <memory>
 #include <unordered_map>
-#include <queue>
-#include <atomic>
 
 #include "../factor/marginalization_factor.h"
 #include "../factor/integration_base.h"
@@ -24,21 +24,24 @@ public:
     EstimatorMargin();
     ~EstimatorMargin();
 
-    void setParameters(std::vector<ResidualBlockInfo *> _factors,
+    void setParameters(const std::vector<ResidualBlockInfo *> &_factors,
                        int _m, int _n,
-                       std::unordered_map<long, int> _parameter_block_size,
-                       std::unordered_map<long, int> _parameter_block_idx);
+                       const std::unordered_map<long, int> &_parameter_block_size,
+                       const std::unordered_map<long, int> &_parameter_block_idx);
 
-    void processMarginalization();
+    void waitForResult(MarginalizationInfo *target);
     void clearState();
 
+private:
+    void processMarginalization();
     std::mutex mMarginalization;
+    std::condition_variable state_changed;
     std::thread marginalThread;
 
-    MarginalizationInfo4Mul *marginalizationInfo4Mul;
+    std::unique_ptr<MarginalizationInfo4Mul> marginalizationInfo4Mul;
 
     Eigen::MatrixXd linearized_jacobians;
     Eigen::VectorXd linearized_residuals;
-    bool marginStart;
-    std::atomic<bool> lastMarginHasDone{false};
+    bool result_available = false;
+    bool stopping = false;
 };

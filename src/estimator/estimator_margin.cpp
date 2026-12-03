@@ -2,11 +2,6 @@
 
 EstimatorMargin::EstimatorMargin()
 {
-    mMarginalization.lock();
-    lastMarginHasDone.store(false);
-    marginStart = false;
-    marginalizationInfo4Mul = nullptr;
-    mMarginalization.unlock();
     marginalThread = std::thread(&EstimatorMargin::processMarginalization, this);
     Utility::set_thread_affinity(marginalThread.native_handle(), {4, 5, 6, 7});
     pthread_setname_np(marginalThread.native_handle(), "vins_margin");
@@ -14,62 +9,61 @@ EstimatorMargin::EstimatorMargin()
 
 EstimatorMargin::~EstimatorMargin()
 {
-    marginalThread.join();
-    if (nullptr != marginalizationInfo4Mul)
     {
-        delete marginalizationInfo4Mul;
-        marginalizationInfo4Mul = nullptr;
+        std::lock_guard<std::mutex> lock(mMarginalization);
+        stopping = true;
     }
+    state_changed.notify_all();
+    marginalThread.join();
 }
 
-void EstimatorMargin::setParameters(std::vector<ResidualBlockInfo *> _factors,
+void EstimatorMargin::setParameters(const std::vector<ResidualBlockInfo *> &_factors,
                                     int _m, int _n,
-                                    std::unordered_map<long, int> _parameter_block_size,
-                                    std::unordered_map<long, int> _parameter_block_idx)
+                                    const std::unordered_map<long, int> &_parameter_block_size,
+                                    const std::unordered_map<long, int> &_parameter_block_idx)
 {
-    marginalizationInfo4Mul = new MarginalizationInfo4Mul(_factors, _m, _n, _parameter_block_size, _parameter_block_idx);
+    auto job = std::make_unique<MarginalizationInfo4Mul>(_factors, _m, _n, _parameter_block_size, _parameter_block_idx);
+    {
+        std::lock_guard<std::mutex> lock(mMarginalization);
+        marginalizationInfo4Mul = std::move(job);
+        result_available = false;
+    }
+    state_changed.notify_all();
+}
+
+void EstimatorMargin::waitForResult(MarginalizationInfo *target)
+{
+    std::unique_lock<std::mutex> lock(mMarginalization);
+    state_changed.wait(lock, [this] { return !marginalizationInfo4Mul; });
+    if (result_available && target && target->valid)
+        target->setParameters(std::move(linearized_jacobians), std::move(linearized_residuals));
+    result_available = false;
 }
 
 void EstimatorMargin::clearState()
 {
-    mMarginalization.lock();
-    lastMarginHasDone.store(false);
-    mMarginalization.unlock();
-
-    marginStart = false;
-    if (nullptr != marginalizationInfo4Mul)
     {
-        delete marginalizationInfo4Mul;
-        marginalizationInfo4Mul = nullptr;
+        std::lock_guard<std::mutex> lock(mMarginalization);
+        marginalizationInfo4Mul.reset();
+        result_available = false;
     }
+    state_changed.notify_all();
 }
 
 void EstimatorMargin::processMarginalization()
 {
-    while (1)
+    std::unique_lock<std::mutex> lock(mMarginalization);
+    while (true)
     {
-        if (marginStart)
-        {
-            mMarginalization.lock();
-            lastMarginHasDone.store(false);
-            mMarginalization.unlock();
+        state_changed.wait(lock, [this] { return stopping || marginalizationInfo4Mul; });
+        if (stopping)
+            return;
 
-            marginalizationInfo4Mul->marginalize();
-
-            mMarginalization.lock();
-            lastMarginHasDone.store(true);
-            linearized_jacobians = marginalizationInfo4Mul->linearized_jacobians;
-            linearized_residuals = marginalizationInfo4Mul->linearized_residuals;
-            marginStart = false;
-            if (nullptr != marginalizationInfo4Mul)
-            {
-                delete marginalizationInfo4Mul;
-                marginalizationInfo4Mul = nullptr;
-            }
-            mMarginalization.unlock();
-        }
-
-        std::chrono::milliseconds dura(2);
-        std::this_thread::sleep_for(dura);
+        marginalizationInfo4Mul->marginalize();
+        linearized_jacobians = std::move(marginalizationInfo4Mul->linearized_jacobians);
+        linearized_residuals = std::move(marginalizationInfo4Mul->linearized_residuals);
+        marginalizationInfo4Mul.reset();
+        result_available = true;
+        state_changed.notify_all();
     }
 }
